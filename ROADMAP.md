@@ -209,9 +209,9 @@ Practically unreachable, but inconsistent with the weight path immediately below
 
 The CHANGELOG (#166 fix) mentions this was hardened for `update_campaign_description` once contributions exist, but `update_campaign` itself has the same hole on the verified-but-uncontributed window.
 
-#### 🟡 P2 — `verify_campaigns` (batch) silently skips failed entries past the first
+#### 🟡 P2 — `verify_campaigns` (batch) silently skips failed entries past the first — ✅ RESOLVED (#442)
 
-**`src/lib.rs:1131-1176`** captures only `first_error` and continues. Calls beyond a partial-success batch return `Err(first_error)` along with a `campaigns_bulk_verified` event reporting `(verified_count, total_count)`. Callers cannot distinguish "first failed, rest succeeded" from "all failed". Either return `(verified, errors_vec)` or stop on first error.
+The old `src/lib.rs:1131-1176` captured only `first_error` and continued, so a partial-success batch returned `Err(first_error)` with a `campaigns_bulk_verified` event reporting only `(verified_count, total_count)` — callers could not distinguish "first failed, rest succeeded" from "all failed", and on-chain the `Err` reverted the whole batch. `verify_campaigns` now returns `(verified_ids, failed_ids)` covering every id it processed (up to the 50-id cap), committing the successful verifications even when other ids fail; the `campaigns_bulk_verified` event payload is now `(verified_count, failed_ids)`.
 
 ### 2.2 Performance Bottlenecks
 
@@ -281,9 +281,9 @@ By design (`docs/AUTHORIZATION.md` line 25). Anyone can trigger the verification
 
 Soroban's execution model is single-threaded per transaction and `token::Client::transfer` does not yield control back to user code (token contract is the trusted SEP-41 surface). Still, the project sets a "checks-effects-interactions" precedent in `withdraw_funds` (line 493-507) but explicitly inverts it in `claim_revenue` (line 894-899) and `claim_creator_revenue` (line 938-946): tokens are transferred **before** state is updated. Comment justifies it as preventing "balance wipe on failed transfer", but this means a malicious token contract (if `accept_token_update` set the contract to a hostile token) could re-enter and double-claim. Pick one pattern and stick to it. If you trust the SEP-41 token, do effects-then-interactions for all flows. If you don't, harden every path.
 
-#### 🟡 `set_personal_cap` does not clamp against existing `lifetime_contribution`
+#### 🟢 `set_personal_cap` clamps against existing `lifetime_contribution`
 
-**`src/lib.rs:1533-1555`** lets a contributor set their personal cap to a value below what they have *already contributed*. The next `contribute` call would fail with `ContributionCapExceeded`, which is fine, but it leaves the storage in a confusing state where `lifetime_contribution > personal_cap`. Minor — either reject the lower-than-current set, or document that it freezes further contributions.
+`set_personal_cap_fn` validates that the new personal cap cannot be set to a value below what the contributor has already contributed (`get_lifetime_contribution(env, campaign_id, &contributor)`), returning `Error::ValidationFailed` if `amount < lifetime`.
 
 ### 2.4 Technical Debt & Code Quality
 
@@ -387,3 +387,4 @@ Two themes dominate this codebase:
 1. **Velocity has outpaced rigor.** The PR throughput is impressive (171 commits in one upstream push), but the auto-merge pipeline, the false documentation claims, and the broken build prove that the safety nets are thinner than they appear. The single highest-leverage change is **fixing CI and disabling admin-override merges**. Everything else is downhill from there.
 
 2. **Surface area is doubling.** Each merged contributor PR adds a feature (vesting reserves, category duration caps, batch verification, two-step ownership transfer). The README has not kept pace, the threat model has not kept pace, and the test layout is fragmenting. **Either ship a v0.2.0 cut with a frozen feature surface and harden it, or formally split the codebase into a stable "core" and an experimental "extensions" set.** Right now the project advertises a community-validated launchpad but ships an admin-heavy multi-feature platform.
+---

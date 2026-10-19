@@ -1,7 +1,9 @@
 use soroban_sdk::{token, Address, Env};
 
 use crate::errors::Error;
-use crate::storage::{get_admin, get_campaign, get_campaign_start_time, get_token, AdminKey};
+use crate::storage::{
+    get_admin, get_campaign, get_campaign_start_time, get_campaign_token, get_token, AdminKey,
+};
 use crate::types::Campaign;
 
 /// A campaign's position in its lifecycle, derived from its stored flags.
@@ -31,11 +33,11 @@ impl CampaignState {
     /// Derives the dominant lifecycle state from a campaign's flags, in
     /// priority order: `Cancelled` > `Withdrawn` > `Verified` > `Active`.
     pub fn of(campaign: &Campaign) -> Self {
-        if campaign.is_cancelled {
+        if campaign.is_cancelled() {
             CampaignState::Cancelled
-        } else if campaign.funds_withdrawn {
+        } else if campaign.funds_withdrawn() {
             CampaignState::Withdrawn
-        } else if campaign.is_verified {
+        } else if campaign.is_verified() {
             CampaignState::Verified
         } else {
             CampaignState::Active
@@ -73,6 +75,8 @@ pub(crate) fn get_creator_campaign(env: &Env, campaign_id: u32) -> Result<Campai
     Ok(campaign)
 }
 
+/// #787: `Campaign` is a heavy struct (contains Strings, Addresses, 20+ fields)
+/// so validation helpers take `&Campaign` to avoid unnecessary WASM copying.
 pub(crate) fn assert_creator(campaign: &Campaign) -> Result<(), Error> {
     campaign.creator.require_auth();
     Ok(())
@@ -87,15 +91,49 @@ pub(crate) fn assert_admin(env: &Env, caller: &Address) -> Result<(), Error> {
     Ok(())
 }
 
+/// Authorize the current call as the contract admin, returning early with
+/// `Error::NotAuthorized` from the enclosing function otherwise (#1262).
+///
+/// - `ensure_admin!(env)` requires the *stored* admin's signature and
+///   evaluates to that admin `Address`, for entry points that take no
+///   caller argument.
+/// - `ensure_admin!(env, &caller)` checks that `caller` is the stored admin
+///   and requires `caller`'s signature.
+///
+/// Both forms go through [`assert_admin`], so the check order (identity
+/// before `require_auth`) and error are identical to the hand-written form.
+macro_rules! ensure_admin {
+    ($env:expr) => {{
+        let admin = $crate::storage::get_admin($env);
+        $crate::lifecycle::assert_admin($env, &admin)?;
+        admin
+    }};
+    ($env:expr, $caller:expr) => {
+        $crate::lifecycle::assert_admin($env, $caller)?
+    };
+}
+pub(crate) use ensure_admin;
+
+/// Publishes a Soroban event with the given topics tuple and data payload.
+///
+/// Wraps `env.events().publish()` to keep event emission idiomatic and
+/// consistent across all contract entrypoints (#1214).
+macro_rules! emit_event {
+    ($env:expr, $topics:expr, $data:expr) => {
+        $env.events().publish($topics, $data)
+    };
+}
+pub(crate) use emit_event;
+
 pub(crate) fn require_active_campaign(campaign: &Campaign) -> Result<(), Error> {
-    if campaign.is_cancelled || !campaign.is_active {
+    if campaign.is_cancelled() || !campaign.is_active() {
         return Err(Error::CampaignNotActive);
     }
     Ok(())
 }
 
 pub(crate) fn require_unverified_campaign(campaign: &Campaign) -> Result<(), Error> {
-    if campaign.is_verified {
+    if campaign.is_verified() {
         return Err(Error::CampaignAlreadyVerified);
     }
     Ok(())
@@ -138,6 +176,17 @@ pub(crate) fn token_client(env: &Env) -> token::Client<'_> {
     token::Client::new(env, &get_token(env))
 }
 
+/// A client for the currency a specific campaign is denominated in (#784).
+///
+/// Every campaign-scoped movement of value — contributions, refunds,
+/// withdrawals, milestone payouts, revenue — must go through this rather than
+/// `token_client`, or a campaign funded in one asset could be paid out in
+/// another. `token_client` remains correct only for platform-wide concerns
+/// that are not tied to a campaign.
+pub(crate) fn campaign_token_client(env: &Env, campaign_id: u32) -> token::Client<'_> {
+    token::Client::new(env, &get_campaign_token(env, campaign_id))
+}
+
 pub(crate) fn campaign_start_time_or_error(env: &Env, campaign_id: u32) -> Result<u64, Error> {
     get_campaign_start_time(env, campaign_id).ok_or(Error::InvalidDuration)
 }
@@ -161,15 +210,29 @@ mod tests {
             creator: creator.clone(),
             first_creator: creator,
             pending_creator: MaybePendingCreator::None,
+            pending_creator_expiry: 0,
             title: String::from_str(env, "t"),
             description: String::from_str(env, "d"),
             funding_goal: 1_000,
             deadline: 0,
             amount_raised: 0,
-            is_active,
-            funds_withdrawn,
-            is_cancelled,
-            is_verified,
+            status: (if is_active {
+                crate::types::CAMPAIGN_ACTIVE
+            } else {
+                0
+            }) | (if funds_withdrawn {
+                crate::types::CAMPAIGN_SUCCEEDED
+            } else {
+                0
+            }) | (if is_cancelled {
+                crate::types::CAMPAIGN_PAUSED
+            } else {
+                0
+            }) | (if is_verified {
+                crate::types::CAMPAIGN_VALIDATED
+            } else {
+                0
+            }),
             category: Category::Learner,
             has_revenue_sharing: false,
             revenue_share_percentage: 0,

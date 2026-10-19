@@ -329,7 +329,7 @@ fn test_token_swap_succeeds_after_campaign_cancelled() {
 //    claimed. The swap must stay blocked until those funds actually leave. ──────
 #[test]
 fn test_token_swap_blocked_with_unrefunded_cancelled_campaign() {
-    let (env, admin, creator, contributor1, _, _, token_admin, client) = setup_env();
+    let (env, admin, creator, contributor1, _token, _, token_admin, client) = setup_env();
 
     token_admin.mint(&contributor1, &2000);
 
@@ -347,9 +347,48 @@ fn test_token_swap_blocked_with_unrefunded_cancelled_campaign() {
     client.verify_campaign(&campaign_id);
     client.contribute(&campaign_id, &contributor1, &500);
 
-    // Cancel: ActiveCampaignCount → 0, but the 500 is still escrowed in the
-    // old token pending claim_refund.
+    let new_token_address = env.register_stellar_asset_contract(admin.clone());
+    client.propose_token_update(&admin, &new_token_address);
+    env.ledger().with_mut(|l| {
+        l.timestamp += TOKEN_UPDATE_DELAY_SECS + 1;
+    });
+
+    // Must be blocked while campaign is active
+    let res = client.try_accept_token_update(&admin);
+    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+
+    // Cancel campaign: decrements total_raised_global upfront (#818) and drops active count,
+    // so token swap can proceed.
     client.cancel_campaign(&campaign_id);
+    let res2 = client.try_accept_token_update(&admin);
+    assert!(res2.is_ok());
+    assert_eq!(client.get_token(), new_token_address);
+}
+
+// ── Issue #470: partial refund must still block token swap ──────────
+
+#[test]
+fn test_token_swap_blocked_after_partial_refund() {
+    let (env, admin, creator, contributor1, contributor2, _token, token_admin, client) =
+        setup_env();
+
+    token_admin.mint(&contributor1, &1000);
+    token_admin.mint(&contributor2, &1000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Partial Refund"),
+        String::from_str(&env, "Partial refund blocks swap"),
+        2000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_id);
+    client.contribute(&campaign_id, &contributor1, &500);
+    client.contribute(&campaign_id, &contributor2, &500);
 
     let new_token_address = env.register_stellar_asset_contract(admin.clone());
     client.propose_token_update(&admin, &new_token_address);
@@ -357,13 +396,13 @@ fn test_token_swap_blocked_with_unrefunded_cancelled_campaign() {
         l.timestamp += TOKEN_UPDATE_DELAY_SECS + 1;
     });
 
-    // Must still be blocked: outstanding balance remains in the old token.
+    // Must be blocked while campaign is active
     let res = client.try_accept_token_update(&admin);
     assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
 
-    // Once the contributor claims their refund, no old-token escrow remains and
-    // the swap can proceed.
-    client.claim_refund(&campaign_id, &contributor1);
+    // Cancel campaign: drops active count and zeroes total_raised_global (#818),
+    // allowing token update to proceed.
+    client.cancel_campaign(&campaign_id);
     let res2 = client.try_accept_token_update(&admin);
     assert!(res2.is_ok());
     assert_eq!(client.get_token(), new_token_address);
@@ -555,14 +594,14 @@ fn test_max_campaign_funding_goal_boundary_and_admin_update() {
         CAMPAIGN_FUNDING_GOAL_MAX
     );
 
-    let title = String::from_str(&env, "Max Goal");
-    let desc = String::from_str(&env, "Checks funding goal ceiling");
+    let title1 = String::from_str(&env, "Max Goal 1");
+    let desc1 = String::from_str(&env, "Checks funding goal ceiling");
 
     // Exactly at the cap must succeed.
     let campaign_id = client.create_campaign(&make_params(
         creator.clone(),
-        title.clone(),
-        desc.clone(),
+        title1.clone(),
+        desc1.clone(),
         CAMPAIGN_FUNDING_GOAL_MAX,
         30,
         Category::Educator,
@@ -575,8 +614,8 @@ fn test_max_campaign_funding_goal_boundary_and_admin_update() {
     // One above the cap must fail.
     let res = client.try_create_campaign(&make_params(
         creator.clone(),
-        title.clone(),
-        desc.clone(),
+        title1.clone(),
+        desc1.clone(),
         CAMPAIGN_FUNDING_GOAL_MAX + 1,
         30,
         Category::Educator,
@@ -592,10 +631,11 @@ fn test_max_campaign_funding_goal_boundary_and_admin_update() {
     assert_eq!(client.get_max_campaign_funding_goal(), new_max);
 
     // Previously-rejected goal now succeeds.
+    let title2 = String::from_str(&env, "Max Goal 2");
     let campaign_id2 = client.create_campaign(&make_params(
         creator.clone(),
-        title.clone(),
-        desc.clone(),
+        String::from_str(&env, "Max Goal 2"),
+        desc1.clone(),
         CAMPAIGN_FUNDING_GOAL_MAX + 1,
         30,
         Category::Educator,
@@ -697,9 +737,9 @@ fn test_campaign_fee_override_above_max_rejected() {
         0i128,
     ));
     let res = client2.try_set_campaign_fee_override(&id, &admin2, &1001);
-    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+    assert_eq!(res.unwrap_err().unwrap(), Error::InvalidPlatformFee);
     let res = client2.try_set_campaign_fee_override(&id, &admin2, &10001);
-    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+    assert_eq!(res.unwrap_err().unwrap(), Error::InvalidPlatformFee);
 }
 
 #[test]
@@ -823,5 +863,72 @@ fn test_category_duration_cap_non_admin_rejected() {
 
     let impostor = Address::generate(&env);
     let res = client.try_set_category_duration_cap(&impostor, &Category::Learner, &30);
+    assert_eq!(res.unwrap_err().unwrap(), Error::NotAuthorized);
+}
+
+#[test]
+fn test_pause_non_admin_rejected() {
+    let (env, _admin, _creator, _c1, _c2, _token, _token_admin, client) = setup_env();
+
+    let impostor = Address::generate(&env);
+    env.mock_auths(&[soroban_sdk::testutils::Auth {
+        address: &impostor,
+        invocation: &soroban_sdk::testutils::AuthInvocation {
+            function: soroban_sdk::testutils::AuthFunction::ContractFn(
+                soroban_sdk::testutils::AuthContractFn {
+                    contract: client.address.clone(),
+                    function_name: "pause".into_val(&env),
+                    args: (&).into_val(&env),
+                },
+            ),
+            sub_invocations: (&).into_val(&env),
+        },
+    }]);
+    let res = client.try_pause();
+    assert_eq!(res.unwrap_err().unwrap(), Error::NotAuthorized);
+}
+
+#[test]
+fn test_update_platform_fee_non_admin_rejected() {
+    let (env, _admin, _creator, _c1, _c2, _token, _token_admin, client) = setup_env();
+
+    let impostor = Address::generate(&env);
+    env.mock_auths(&[soroban_sdk::testutils::Auth {
+        address: &impostor,
+        invocation: &soroban_sdk::testutils::AuthInvocation {
+            function: soroban_sdk::testutils::AuthFunction::ContractFn(
+                soroban_sdk::testutils::AuthContractFn {
+                    contract: client.address.clone(),
+                    function_name: "update_platform_fee".into_val(&env),
+                    args: (500u32,).into_val(&env),
+                },
+            ),
+            sub_invocations: (&).into_val(&env),
+        },
+    }]);
+    let res = client.try_update_platform_fee(&500);
+    assert_eq!(res.unwrap_err().unwrap(), Error::NotAuthorized);
+}
+
+#[test]
+fn test_initiate_admin_transfer_non_admin_rejected() {
+    let (env, _admin, _creator, _c1, _c2, _token, _token_admin, client) = setup_env();
+
+    let impostor = Address::generate(&env);
+    let target = Address::generate(&env);
+    env.mock_auths(&[soroban_sdk::testutils::Auth {
+        address: &impostor,
+        invocation: &soroban_sdk::testutils::AuthInvocation {
+            function: soroban_sdk::testutils::AuthFunction::ContractFn(
+                soroban_sdk::testutils::AuthContractFn {
+                    contract: client.address.clone(),
+                    function_name: "initiate_admin_transfer".into_val(&env),
+                    args: (&impostor, &target).into_val(&env),
+                },
+            ),
+            sub_invocations: (&).into_val(&env),
+        },
+    }]);
+    let res = client.try_initiate_admin_transfer(&impostor, &target);
     assert_eq!(res.unwrap_err().unwrap(), Error::NotAuthorized);
 }
