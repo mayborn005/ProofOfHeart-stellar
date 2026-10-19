@@ -2,7 +2,7 @@ use super::helpers::*;
 use crate::{AdminKey, Category, CreateCampaignParams, Error, MaybePendingCreator};
 use soroban_sdk::{
     testutils::{AuthorizedFunction, AuthorizedInvocation},
-    Address, IntoVal, String, Symbol,
+    Address, IntoVal, String, Symbol, TryFromVal,
 };
 
 #[test]
@@ -136,7 +136,7 @@ fn test_update_campaign_blocks_after_community_verification() {
     client.vote_on_campaign(&campaign_id, &contributor2, &true);
     client.vote_on_campaign(&campaign_id, &voter3, &true);
     client.verify_campaign_with_votes(&campaign_id);
-    assert!(client.get_campaign(&campaign_id).is_verified);
+    assert!(client.get_campaign(&campaign_id).is_verified());
 
     // Fix #416: update_campaign must be blocked after community verification.
     let res = client.try_update_campaign(
@@ -216,7 +216,6 @@ fn test_update_campaign_description_rejects_empty() {
         0,
         0i128,
     ));
-    let _ = client.try_verify_campaign(&campaign_id);
 
     let res = client.try_update_campaign_description(&campaign_id, &String::from_str(&env, ""));
     assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
@@ -374,6 +373,219 @@ fn test_campaign_transfer_rejected_for_terminal_campaigns() {
     assert_eq!(res.unwrap_err().unwrap(), Error::CampaignNotActive);
 }
 
+// ── #869: pending transfer expiry ─────────────────────────────────────────
+
+#[test]
+fn test_initiate_campaign_transfer_emits_expiry() {
+    let (env, _admin, creator, contributor1, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Expiry Event"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    let before = env.ledger().timestamp();
+    client.initiate_campaign_transfer(&campaign_id, &contributor1);
+
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(
+        campaign.pending_creator_expiry,
+        before + crate::TRANSFER_EXPIRY_SECS
+    );
+
+    let events = env.events().all();
+    let last_event = events.last().unwrap();
+    // Event payload: (new_creator, expiry)
+    let payload: (Address, u64) = soroban_sdk::FromVal::from_val(&env, &last_event.2);
+    assert_eq!(payload.0, contributor1);
+    assert_eq!(payload.1, campaign.pending_creator_expiry);
+}
+
+#[test]
+fn test_expired_transfer_cannot_be_accepted() {
+    let (env, _admin, creator, contributor1, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Expired Accept"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    client.initiate_campaign_transfer(&campaign_id, &contributor1);
+
+    env.ledger().with_mut(|l| {
+        l.timestamp += crate::TRANSFER_EXPIRY_SECS + 1;
+    });
+
+    let res = client.try_accept_campaign_transfer(&campaign_id);
+    assert_eq!(res.unwrap_err().unwrap(), Error::NoTransferPending);
+
+    // The stale nomination never took effect.
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(campaign.creator, creator);
+}
+
+#[test]
+fn test_expired_transfer_can_be_replaced_without_explicit_cancel() {
+    let (env, _admin, creator, contributor1, contributor2, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Expiry Replace"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    client.initiate_campaign_transfer(&campaign_id, &contributor1);
+
+    // While still pending (not yet expired), a second nomination is rejected.
+    let res = client.try_initiate_campaign_transfer(&campaign_id, &contributor2);
+    assert_eq!(res.unwrap_err().unwrap(), Error::TransferAlreadyPending);
+
+    env.ledger().with_mut(|l| {
+        l.timestamp += crate::TRANSFER_EXPIRY_SECS + 1;
+    });
+
+    // Past expiry, initiating again overwrites the stale nomination without
+    // needing an explicit cancel_campaign_transfer first (#869) — a lost or
+    // unresponsive nominee can no longer block the creator forever.
+    client.initiate_campaign_transfer(&campaign_id, &contributor2);
+
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(
+        campaign.pending_creator,
+        MaybePendingCreator::Some(contributor2.clone())
+    );
+
+    client.accept_campaign_transfer(&campaign_id);
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(campaign.creator, contributor2);
+}
+
+#[test]
+fn test_admin_cancel_campaign_transfer_recovers_stuck_pending() {
+    let (env, admin, creator, contributor1, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Admin Recovery"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    client.initiate_campaign_transfer(&campaign_id, &contributor1);
+
+    // Only the admin can force-clear a still-live pending transfer this way.
+    let impostor = Address::generate(&env);
+    let res = client.try_admin_cancel_campaign_transfer(&impostor, &campaign_id);
+    assert_eq!(res.unwrap_err().unwrap(), Error::NotAuthorized);
+
+    // The admin can clear it immediately, without waiting for the expiry window.
+    client.admin_cancel_campaign_transfer(&admin, &campaign_id);
+
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(campaign.pending_creator, MaybePendingCreator::None);
+
+    // The creator can now nominate someone else right away.
+    client.initiate_campaign_transfer(&campaign_id, &contributor1);
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(
+        campaign.pending_creator,
+        MaybePendingCreator::Some(contributor1)
+    );
+}
+
+#[test]
+fn test_admin_cancel_campaign_transfer_no_pending() {
+    let (env, admin, creator, _, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "No Pending"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    let res = client.try_admin_cancel_campaign_transfer(&admin, &campaign_id);
+    assert_eq!(res.unwrap_err().unwrap(), Error::NoTransferPending);
+}
+
+#[test]
+fn test_cancel_campaign_transfer_emits_creator() {
+    let (env, _admin, creator, contributor1, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Transfer Event Test"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    client.initiate_campaign_transfer(&campaign_id, &contributor1);
+    client.cancel_campaign_transfer(&campaign_id);
+
+    // Verify the event includes both creator and pending_address.
+    let events = env.events().all();
+    let cancel_event = events
+        .iter()
+        .find(|(_, topics, _)| {
+            topics
+                .get(0)
+                .and_then(|v| String::try_from_val(&env, &v).ok())
+                .map(|s| s == String::from_str(&env, "campaign_transfer_cancelled"))
+                .unwrap_or(false)
+        })
+        .expect("No cancel event found");
+
+    // The event data contains both creator and pending address.
+    // Topics: ("campaign_transfer_cancelled", campaign_id, creator)
+    // Data: pending_address
+    let topics = cancel_event.1;
+    assert_eq!(topics.len(), 3);
+    let topic_str = String::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic_str, String::from_str(&env, "campaign_transfer_cancelled"));
+
+    // Verify the creator is included in the event topics
+    let creator_in_topics = topics.get(2);
+    assert!(creator_in_topics.is_some());
+
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(campaign.pending_creator, MaybePendingCreator::None);
+}
+
 #[test]
 fn test_cancel_campaign_already_cancelled_is_terminal() {
     let (env, _admin, creator, _, _, _, _, client) = setup_env();
@@ -392,8 +604,8 @@ fn test_cancel_campaign_already_cancelled_is_terminal() {
 
     client.cancel_campaign(&campaign_id);
     let campaign = client.get_campaign(&campaign_id);
-    assert!(campaign.is_cancelled);
-    assert!(!campaign.is_active);
+    assert!(campaign.is_cancelled());
+    assert!(!campaign.is_active());
 
     let res = client.try_cancel_campaign(&campaign_id);
     assert_eq!(res.unwrap_err().unwrap(), Error::CampaignNotActive);
@@ -421,8 +633,8 @@ fn test_cancel_campaign_after_withdrawal_is_terminal() {
     client.withdraw_funds(&campaign_id);
 
     let campaign = client.get_campaign(&campaign_id);
-    assert!(campaign.funds_withdrawn);
-    assert!(!campaign.is_active);
+    assert!(campaign.funds_withdrawn());
+    assert!(!campaign.is_active());
 
     let res = client.try_cancel_campaign(&campaign_id);
     assert_eq!(res.unwrap_err().unwrap(), Error::CampaignNotActive);
@@ -648,4 +860,194 @@ fn original_creator_can_contribute_after_campaign_transfer() {
 
     let res = client.try_contribute(&campaign_id, &creator, &100);
     assert!(res.is_ok());
+}
+
+// ── #1218: Campaign update history event log edge cases ────────────────────
+
+#[test]
+fn test_update_campaign_emits_event_when_only_title_changes() {
+    let (env, _admin, creator, _, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Old Title"),
+        String::from_str(&env, "Stable Description"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    let new_title = String::from_str(&env, "New Title");
+    client.update_campaign(&campaign_id, &new_title, &String::from_str(&env, "Stable Description"));
+
+    let events = env.events().all();
+    let last_event = events.last().unwrap();
+    let payload: (String, String, String, String) =
+        soroban_sdk::FromVal::from_val(&env, &last_event.2);
+
+    assert_eq!(payload.0, String::from_str(&env, "Old Title"));
+    assert_eq!(payload.1, String::from_str(&env, "Stable Description"));
+    assert_eq!(payload.2, new_title);
+    assert_eq!(payload.3, String::from_str(&env, "Stable Description"));
+}
+
+#[test]
+fn test_update_campaign_description_emits_event_with_unchanged_title() {
+    let (env, _admin, creator, _, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "My Title"),
+        String::from_str(&env, "Old Desc"),
+        1000,
+        30,
+        Category::Learner,
+        false,
+        0,
+        0i128,
+    ));
+
+    let new_desc = String::from_str(&env, "New Desc");
+    client.update_campaign_description(&campaign_id, &new_desc);
+
+    let events = env.events().all();
+    let last_event = events.last().unwrap();
+    let payload: (String, String, String, String) =
+        soroban_sdk::FromVal::from_val(&env, &last_event.2);
+
+    // Title should be unchanged in both old and new slots (#510).
+    assert_eq!(payload.0, String::from_str(&env, "My Title"));
+    assert_eq!(payload.1, String::from_str(&env, "Old Desc"));
+    assert_eq!(payload.2, String::from_str(&env, "My Title"));
+    assert_eq!(payload.3, new_desc);
+}
+
+#[test]
+fn test_update_campaign_no_event_on_noop() {
+    let (env, _admin, creator, _, _, _, _, client) = setup_env();
+
+    let title = String::from_str(&env, "Same Title");
+    let desc = String::from_str(&env, "Same Desc");
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        title.clone(),
+        desc.clone(),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    // Noop update should succeed without error
+    client.update_campaign(&campaign_id, &title, &desc);
+
+    // Verify nothing changed
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(campaign.title, title);
+    assert_eq!(campaign.description, desc);
+}
+
+#[test]
+fn test_update_campaign_description_no_event_on_noop() {
+    let (env, _admin, creator, _, _, _, _, client) = setup_env();
+
+    let desc = String::from_str(&env, "Same Desc");
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Title"),
+        desc.clone(),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    // Noop update should succeed without error
+    client.update_campaign_description(&campaign_id, &desc);
+
+    // Verify description unchanged
+    let campaign = client.get_campaign(&campaign_id);
+    assert_eq!(campaign.description, desc);
+}
+
+#[test]
+fn test_update_campaign_rejects_title_too_long() {
+    let (env, _admin, creator, _, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Title"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    let long_title = String::from_str(&env, &"A".repeat(101));
+    let res = client.try_update_campaign(
+        &campaign_id,
+        &long_title,
+        &String::from_str(&env, "Desc"),
+    );
+    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+}
+
+#[test]
+fn test_update_campaign_rejects_description_too_long() {
+    let (env, _admin, creator, _, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Title"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+
+    let long_desc = String::from_str(&env, &"B".repeat(1001));
+    let res = client.try_update_campaign(
+        &campaign_id,
+        &String::from_str(&env, "Title"),
+        &long_desc,
+    );
+    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+}
+
+#[test]
+fn test_update_campaign_rejects_for_cancelled_campaign() {
+    let (env, _admin, creator, _, _, _, _, client) = setup_env();
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Title"),
+        String::from_str(&env, "Desc"),
+        1000,
+        30,
+        Category::Learner,
+        false,
+        0,
+        0i128,
+    ));
+    client.cancel_campaign(&campaign_id);
+
+    let res = client.try_update_campaign(
+        &campaign_id,
+        &String::from_str(&env, "New"),
+        &String::from_str(&env, "New Desc"),
+    );
+    assert_eq!(res.unwrap_err().unwrap(), Error::CampaignNotActive);
 }

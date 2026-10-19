@@ -35,6 +35,7 @@ This repository contains the **Soroban smart contract** that powers the on-chain
 - **Create Campaign** — Launch a new fundraising campaign via `CreateCampaignParams` (title, description, funding goal, duration in days, category, revenue-sharing settings, and per-user contribution cap).
 - **Update Campaign** — Edit title and/or description before any contributions are received.
 - **Extend Deadline** — Extend a campaign's deadline once (within the 365-day maximum).
+- **Tags** — The creator of an active campaign can add up to 10 discovery tags with `add_campaign_tag` (1–32 bytes each, exact-match and case-sensitive, no duplicates). Tags are append-only and cannot be removed. Each tag emits `campaign_tag_added`.
 - **Cancel Campaign** — Campaign creators can cancel an active campaign, enabling contributor refunds. Cancellation is blocked once the funding goal has been reached and funds have not yet been withdrawn, preventing rug-pull behaviour (#164).
 - **Ownership Transfer** — Two-step creator transfer: `initiate_campaign_transfer` → `accept_campaign_transfer` (or `cancel_campaign_transfer`).
 
@@ -53,9 +54,9 @@ This repository contains the **Soroban smart contract** that powers the on-chain
 
 ### Bookmarks
 
-- **Save Campaign** — Wallets can bookmark campaigns on-chain via `save_campaign` to track causes they care about without relying on frontend storage.
-- **Remove Saved Campaign** — Remove a campaign from the saved list with `remove_saved_campaign`.
-- **Get Saved Campaigns** — Retrieve a wallet's bookmarked campaign IDs using `get_saved_campaigns`; this is a public read that any app can query.
+- **Save Campaign** — Wallets can bookmark single or multiple campaigns on-chain via `save_campaign` or `batch_save_campaigns` to track causes without frontend storage dependencies.
+- **Remove / Clear Bookmarks** — Remove a specific campaign from the saved list with `remove_saved_campaign` or clear all bookmarks at once via `clear_saved_campaigns`.
+- **Get Saved Campaigns** — Retrieve a wallet's live (non-cancelled) bookmarked campaign IDs via `get_saved`, total count via `get_saved_count`, or raw saved list via `get_saved_campaigns`.
 
 ### Revenue Sharing
 
@@ -81,6 +82,8 @@ This repository contains the **Soroban smart contract** that powers the on-chain
 - `get_campaign` / `get_campaign_optional` — Retrieve campaign details by ID.
 - `get_campaign_count` — Total campaigns ever created.
 - `get_campaigns_by_category` — Paginated list filtered by category.
+- `get_campaigns_by_tag` — Paginated list of campaigns carrying a tag, in tagging order (zero-based `offset`, same cursor semantics as `get_campaigns_by_category`).
+- `get_campaign_tags` — Tags applied to a campaign, in the order they were added.
 - `get_creator_campaigns` — Paginated list of campaigns by a specific creator.
 - `list_campaigns` — Raw paginated list by insertion order.
 - `list_active_campaigns` — Paginated list of currently active campaigns with a cursor for continued scanning.
@@ -117,9 +120,12 @@ This repository contains the **Soroban smart contract** that powers the on-chain
 
 - Authorization requirements for every public method: `docs/AUTHORIZATION.md`
 - Campaign lifecycle state machine: `docs/CAMPAIGN_LIFECYCLE.md`
+- Donor badge & NFT metadata guidelines (soulbound badges derived from contributions): `docs/badges.md`
 - Contribution cap semantics: `docs/CONTRIBUTION_CAP_POLICY.md`
 - Storage TTL behavior: `docs/STORAGE_TTL_POLICY.md`
 - Threat model and security considerations: `docs/THREAT_MODEL.md`
+- Dependency audit & maintenance (`cargo audit`, ignored advisories, the vendored `ethnum` patch): `docs/DEPENDENCY_AUDIT.md`
+- Community governance & voting (weight formula, quorum/threshold math, admin params): `docs/governance.md`
 
 ## Getting Started
 
@@ -177,6 +183,7 @@ ProofOfHeart-stellar/
     ├── queries.rs                    # Paginated listing and platform stats helpers
     ├── revenue.rs                    # Revenue deposit and claim logic
     ├── storage.rs                    # Storage helpers and DataKey definitions
+    ├── tags.rs                       # add_campaign_tag and the tag index
     ├── types.rs                      # Shared types: Campaign, Category, CreateCampaignParams, etc.
     ├── voting.rs                     # Community voting logic and helpers
     ├── campaigns/
