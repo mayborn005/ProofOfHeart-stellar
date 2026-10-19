@@ -7,6 +7,7 @@ use soroban_sdk::{
     testutils::{AuthorizedFunction, AuthorizedInvocation},
     Address, IntoVal, String, Symbol,
 };
+use proptest::prelude::*;
 
 // ── contribute & basic failure states ───────────────────────────────────────────
 
@@ -41,8 +42,8 @@ fn test_contribute_and_withdraw_success() {
     assert_eq!(token.balance(&creator), 970);
 
     let campaign = client.get_campaign(&campaign_id);
-    assert!(!campaign.is_active);
-    assert!(campaign.funds_withdrawn);
+    assert!(!campaign.is_active());
+    assert!(campaign.funds_withdrawn());
 }
 
 #[test]
@@ -185,19 +186,19 @@ fn test_multiple_concurrent_campaigns_are_isolated() {
 
     client.withdraw_funds(&campaign_1);
 
-    assert!(client.get_campaign(&campaign_1).funds_withdrawn);
-    assert!(!client.get_campaign(&campaign_1).is_active);
+    assert!(client.get_campaign(&campaign_1).funds_withdrawn());
+    assert!(!client.get_campaign(&campaign_1).is_active());
     assert_eq!(client.get_campaign(&campaign_2).amount_raised, 900);
-    assert!(!client.get_campaign(&campaign_2).funds_withdrawn);
+    assert!(!client.get_campaign(&campaign_2).funds_withdrawn());
     assert_eq!(client.get_campaign(&campaign_3).amount_raised, 2000);
 
     client.cancel_campaign(&campaign_2);
-    assert!(client.get_campaign(&campaign_2).is_cancelled);
-    assert!(client.get_campaign(&campaign_3).is_active);
+    assert!(client.get_campaign(&campaign_2).is_cancelled());
+    assert!(client.get_campaign(&campaign_3).is_active());
 
     client.withdraw_funds(&campaign_3);
-    assert!(client.get_campaign(&campaign_3).funds_withdrawn);
-    assert!(!client.get_campaign(&campaign_3).is_active);
+    assert!(client.get_campaign(&campaign_3).funds_withdrawn());
+    assert!(!client.get_campaign(&campaign_3).is_active());
 
     client.deposit_revenue(&campaign_3, &3000);
 
@@ -365,6 +366,36 @@ fn test_contribute_one_second_before_deadline() {
     assert_eq!(client.get_contribution(&campaign_id, &contributor1), 500);
 }
 
+#[test]
+fn test_batch_contribute_failed_transfer_emits_no_events() {
+    let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+
+    token_admin.mint(&contributor1, &1000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Batch Atomicity"),
+        String::from_str(&env, "No events on failed batch transfer"),
+        2000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    let _ = client.try_verify_campaign(&campaign_id);
+
+    let events_before = env.events().all().len();
+    let res = client.try_batch_contribute(
+        &contributor1,
+        &soroban_sdk::vec![&env, (campaign_id, 800i128), (campaign_id, 700i128)],
+    );
+    assert!(res.is_err());
+    assert_eq!(env.events().all().len(), events_before);
+    assert_eq!(client.get_contribution(&campaign_id, &contributor1), 0);
+    assert_eq!(client.get_campaign(&campaign_id).amount_raised, 0);
+}
+
 // ── Issue #408: checked arithmetic in anomaly detection ───────────────────────
 
 #[test]
@@ -452,6 +483,44 @@ fn test_max_contribution_per_user_enforced_across_multiple_transactions() {
 }
 
 #[test]
+fn test_max_contribution_per_transaction_is_admin_configured_and_enforced() {
+    let (env, admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5_000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator,
+        String::from_str(&env, "Transaction cap"),
+        String::from_str(&env, "single contribution limit"),
+        5_000,
+        30,
+        Category::Learner,
+        false,
+        0,
+        0,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    assert_eq!(client.get_max_contribution_per_tx(), 0);
+    client.set_max_contribution_per_tx(&admin, &750);
+    assert_eq!(client.get_max_contribution_per_tx(), 750);
+
+    client.contribute(&campaign_id, &contributor1, &750);
+    let result = client.try_contribute(&campaign_id, &contributor1, &751);
+    assert_eq!(result.unwrap_err().unwrap(), Error::ValidationFailed);
+
+    // The same guard applies to batch contributions, which otherwise bypass
+    // the public single-contribution entry point.
+    let result = client.try_batch_contribute(
+        &contributor1,
+        &soroban_sdk::vec![&env, (campaign_id, 751i128)],
+    );
+    assert_eq!(result.unwrap_err().unwrap(), Error::ValidationFailed);
+
+    client.set_max_contribution_per_tx(&admin, &0);
+    client.contribute(&campaign_id, &contributor1, &751);
+}
+
+#[test]
 fn test_personal_cap_enforcement() {
     let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
     token_admin.mint(&contributor1, &5000);
@@ -486,7 +555,7 @@ fn test_personal_cap_enforcement() {
 }
 
 #[test]
-fn test_anomaly_auto_pause_huge_contribution() {
+fn test_anomaly_rejects_huge_contribution() {
     let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
     token_admin.mint(&contributor1, &10000);
 
@@ -505,7 +574,7 @@ fn test_anomaly_auto_pause_huge_contribution() {
 
     let res = client.try_contribute(&campaign_id, &contributor1, &4001);
     assert_eq!(res.unwrap_err().unwrap(), Error::ContractPaused);
-    // Rollback ensures it's NOT paused.
+    // Rejected, not paused: no code path sets AutoPaused.
     assert!(!client.is_paused());
     assert_eq!(client.get_contribution(&campaign_id, &contributor1), 0);
 
@@ -517,7 +586,7 @@ fn test_anomaly_auto_pause_huge_contribution() {
 }
 
 #[test]
-fn test_anomaly_auto_pause_burst() {
+fn test_anomaly_rejects_burst() {
     let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
     token_admin.mint(&contributor1, &10000);
 
@@ -547,7 +616,7 @@ fn test_anomaly_auto_pause_burst() {
 
     let res = client.try_contribute(&campaign_id, &contributor1, &10);
     assert_eq!(res.unwrap_err().unwrap(), Error::ContractPaused);
-    // Rollback ensures it's NOT paused.
+    // Rejected, not paused: no code path sets AutoPaused.
     assert!(!client.is_paused());
     assert_eq!(client.get_contribution(&campaign_id, &contributor1), 1_200);
 
@@ -601,7 +670,7 @@ fn test_low_activity_campaign_skips_burst_check() {
 }
 
 #[test]
-fn test_huge_contribution_triggers_auto_pause() {
+fn test_huge_contribution_is_rejected() {
     let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
 
     token_admin.mint(&contributor1, &5000);
@@ -619,8 +688,8 @@ fn test_huge_contribution_triggers_auto_pause() {
     });
     client.verify_campaign(&campaign_id);
 
-    // Anomaly detection fires (the Err rollback means AutoPaused doesn't persist
-    // through contribute() itself — test the detection, not the persistence).
+    // Anomaly detection fires and rejects the transaction. It does not pause
+    // the contract: a rejected Soroban invocation rolls back its own writes.
     let res = client.try_contribute(&campaign_id, &contributor1, &2001i128);
     assert_eq!(res.unwrap_err().unwrap(), Error::ContractPaused);
 }
@@ -652,7 +721,7 @@ fn test_cancel_and_refund() {
     client.contribute(&campaign_id, &contributor2, &500);
 
     client.cancel_campaign(&campaign_id);
-    assert!(client.get_campaign(&campaign_id).is_cancelled);
+    assert!(client.get_campaign(&campaign_id).is_cancelled());
 
     client.claim_refund(&campaign_id, &contributor1);
     client.claim_refund(&campaign_id, &contributor2);
@@ -942,7 +1011,7 @@ fn test_claim_refund_clears_existing_revenue_claimed_key() {
     // Artificially mark funds as withdrawn so deposit/claim_revenue bypass the guard.
     env.as_contract(&client.address, || {
         let mut campaign = storage::get_campaign(&env, campaign_id).unwrap();
-        campaign.funds_withdrawn = true;
+        campaign.set_funds_withdrawn(true);
         storage::set_campaign(&env, campaign_id, &campaign);
     });
 
@@ -1136,7 +1205,7 @@ fn test_claim_revenue_amount_raised_zero_guard() {
         let mut campaign = storage::get_campaign(&env, campaign_id).unwrap();
         campaign.amount_raised = 0;
         campaign.effective_amount_raised = 0;
-        campaign.funds_withdrawn = true;
+        campaign.set_funds_withdrawn(true);
         storage::set_campaign(&env, campaign_id, &campaign);
     });
 
@@ -1173,4 +1242,473 @@ fn test_claim_refund_preserves_lifetime_contribution() {
         900,
         "LifetimeContribution should persist after refund for cap enforcement"
     );
+}
+
+// ── batch_contribute (#518) ─────────────────────────────────────────────────
+
+#[test]
+fn test_batch_contribute_multiple_campaigns_single_transfer() {
+    let (env, _admin, creator, contributor1, _, token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5_000);
+
+    let campaign_a = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Campaign A"),
+        String::from_str(&env, "First"),
+        1_000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    let campaign_b = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Campaign B"),
+        String::from_str(&env, "Second"),
+        1_000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_a);
+    client.verify_campaign(&campaign_b);
+
+    client.batch_contribute(
+        &contributor1,
+        &soroban_sdk::vec![&env, (campaign_a, 300i128), (campaign_b, 700i128)],
+    );
+
+    assert_eq!(client.get_contribution(&campaign_a, &contributor1), 300);
+    assert_eq!(client.get_contribution(&campaign_b, &contributor1), 700);
+    assert_eq!(token.balance(&contributor1), 5_000 - 1_000);
+    assert_eq!(token.balance(&client.address), 1_000);
+
+    let events = env.events().all();
+    let summary = events.last().unwrap();
+    let payload: (u32, i128) = soroban_sdk::FromVal::from_val(&env, &summary.2);
+    assert_eq!(payload, (2, 1_000));
+}
+
+#[test]
+fn test_batch_contribute_rejects_empty_batch() {
+    let (env, _admin, _creator, contributor1, _, _token, _token_admin, client) = setup_env();
+
+    let res = client.try_batch_contribute(&contributor1, &soroban_sdk::vec![&env]);
+    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+}
+
+#[test]
+fn test_batch_contribute_rejects_oversized_batch() {
+    let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &10_000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Oversized"),
+        String::from_str(&env, "Too many items"),
+        1_000_000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    let mut items = soroban_sdk::Vec::new(&env);
+    for _ in 0..21 {
+        items.push_back((campaign_id, 1i128));
+    }
+
+    let res = client.try_batch_contribute(&contributor1, &items);
+    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+}
+
+#[test]
+fn test_batch_contribute_reverts_fully_on_invalid_item() {
+    let (env, _admin, creator, contributor1, _, token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5_000);
+
+    let good_campaign = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Good"),
+        String::from_str(&env, "Would succeed alone"),
+        1_000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&good_campaign);
+
+    // Never created/verified — contributing to it must fail the whole batch.
+    let bad_campaign_id = good_campaign + 999;
+
+    let res = client.try_batch_contribute(
+        &contributor1,
+        &soroban_sdk::vec![&env, (good_campaign, 500i128), (bad_campaign_id, 100i128)],
+    );
+    assert_eq!(res.unwrap_err().unwrap(), Error::CampaignNotFound);
+
+    // No partial accounting from the first (otherwise-valid) item.
+    assert_eq!(client.get_contribution(&good_campaign, &contributor1), 0);
+    assert_eq!(token.balance(&contributor1), 5_000);
+    assert_eq!(token.balance(&client.address), 0);
+}
+
+#[test]
+fn test_batch_contribute_rejects_duplicate_campaign_ids() {
+    let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5_000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "No Duplicates"),
+        String::from_str(&env, "Duplicate campaign IDs rejected"),
+        2_000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        1_000i128,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    let res = client.try_batch_contribute(
+        &contributor1,
+        &soroban_sdk::vec![&env, (campaign_id, 600i128), (campaign_id, 500i128)],
+    );
+    assert_eq!(res.unwrap_err().unwrap(), Error::ValidationFailed);
+    assert_eq!(client.get_contribution(&campaign_id, &contributor1), 0);
+}
+
+// ── Property-based tests for contribution accumulation & refund invariants ────
+
+proptest! {
+    #[test]
+    fn prop_contributions_accumulate_correctly(
+        contributions in prop::collection::vec(1i128..10_000i128, 1..10)
+    ) {
+        let (env, _admin, creator, contributor1, _contributor2, _token, token_admin, client) = setup_env();
+
+        // Mint enough tokens for all contributions
+        let total_contributions: i128 = contributions.iter().sum();
+        token_admin.mint(&contributor1, &total_contributions);
+
+        let campaign_id = client.create_campaign(&make_params(
+            creator.clone(),
+            String::from_str(&env, "Property Test Campaign"),
+            String::from_str(&env, "Testing contribution accumulation"),
+            total_contributions,
+            30,
+            Category::Educator,
+            false,
+            0,
+            0i128,
+        ));
+        client.verify_campaign(&campaign_id);
+
+        // Make all contributions
+        for contribution in &contributions {
+            client.contribute(&campaign_id, &contributor1, contribution);
+        }
+
+        // Verify total accumulated matches sum of individual contributions
+        let total_recorded = client.get_contribution(&campaign_id, &contributor1);
+        prop_assert_eq!(total_recorded, total_contributions,
+            "Accumulated contribution should equal sum of all contributions");
+
+        // Verify campaign amount_raised matches total
+        let campaign = client.get_campaign(&campaign_id);
+        prop_assert_eq!(campaign.amount_raised, total_contributions,
+            "Campaign amount_raised should match total contributions");
+    }
+
+    #[test]
+    fn prop_refund_total_equals_contribution_total_on_cancel(
+        contributions in prop::collection::vec(100i128..5_000i128, 2..5)
+    ) {
+        let (env, _admin, creator, contributor1, _contributor2, token, token_admin, client) = setup_env();
+
+        // Mint enough for all contributions
+        let total_contributions: i128 = contributions.iter().sum();
+        token_admin.mint(&contributor1, &(total_contributions * 2));
+
+        let campaign_id = client.create_campaign(&make_params(
+            creator.clone(),
+            String::from_str(&env, "Refund Invariant Campaign"),
+            String::from_str(&env, "Testing refund equals contributions"),
+            total_contributions,
+            30,
+            Category::Educator,
+            false,
+            0,
+            0i128,
+        ));
+        client.verify_campaign(&campaign_id);
+
+        // Make all contributions
+        for contribution in &contributions {
+            client.contribute(&campaign_id, &contributor1, contribution);
+        }
+
+        let balance_before = token.balance(&contributor1);
+
+        // Cancel campaign and claim refund
+        client.cancel_campaign(&campaign_id);
+        client.claim_refund(&campaign_id, &contributor1);
+
+        let balance_after = token.balance(&contributor1);
+        let refund_received = balance_after - balance_before;
+
+        // Verify refund equals original contribution
+        prop_assert_eq!(refund_received, total_contributions,
+            "Refund received should equal total contributions");
+
+        // Verify contribution is cleared
+        let remaining = client.get_contribution(&campaign_id, &contributor1);
+        prop_assert_eq!(remaining, 0,
+            "Contribution should be zero after refund");
+    }
+
+    #[test]
+    fn prop_multi_contributor_total_invariant(
+        contrib1 in 100i128..2_000i128,
+        contrib2 in 100i128..2_000i128,
+        contrib3 in 100i128..2_000i128,
+    ) {
+        let (env, _admin, creator, c1, c2, token, token_admin, client) = setup_env();
+        let c3 = Address::generate(&env);
+
+        let total = contrib1 + contrib2 + contrib3;
+        token_admin.mint(&c1, &contrib1);
+        token_admin.mint(&c2, &contrib2);
+        token_admin.mint(&c3, &contrib3);
+
+        let campaign_id = client.create_campaign(&make_params(
+            creator.clone(),
+            String::from_str(&env, "Multi-Contributor Campaign"),
+            String::from_str(&env, "Testing multi-contributor invariant"),
+            total,
+            30,
+            Category::Educator,
+            false,
+            0,
+            0i128,
+        ));
+        client.verify_campaign(&campaign_id);
+
+        client.contribute(&campaign_id, &c1, &contrib1);
+        client.contribute(&campaign_id, &c2, &contrib2);
+        client.contribute(&campaign_id, &c3, &contrib3);
+
+        // Verify total on campaign matches sum of individual contributions
+        let campaign = client.get_campaign(&campaign_id);
+        prop_assert_eq!(campaign.amount_raised, total,
+            "Campaign total should equal sum of all contributors");
+
+        // Cancel and verify all refunds
+        client.cancel_campaign(&campaign_id);
+
+        let balance_c1_before = token.balance(&c1);
+        let balance_c2_before = token.balance(&c2);
+        let balance_c3_before = token.balance(&c3);
+
+        client.claim_refund(&campaign_id, &c1);
+        client.claim_refund(&campaign_id, &c2);
+        client.claim_refund(&campaign_id, &c3);
+
+        let balance_c1_after = token.balance(&c1);
+        let balance_c2_after = token.balance(&c2);
+        let balance_c3_after = token.balance(&c3);
+
+        let refund1 = balance_c1_after - balance_c1_before;
+        let refund2 = balance_c2_after - balance_c2_before;
+        let refund3 = balance_c3_after - balance_c3_before;
+
+        // Verify each contributor's refund matches their contribution
+        prop_assert_eq!(refund1, contrib1, "c1 refund should equal c1 contribution");
+        prop_assert_eq!(refund2, contrib2, "c2 refund should equal c2 contribution");
+        prop_assert_eq!(refund3, contrib3, "c3 refund should equal c3 contribution");
+
+        // Verify total refunds equal total contributions
+        let total_refunded = refund1 + refund2 + refund3;
+        prop_assert_eq!(total_refunded, total,
+            "Total refunded should equal total contributions");
+    }
+
+    #[test]
+    fn prop_lifetime_contribution_cap_enforced(
+        first_contrib in 100i128..1_000i128,
+        second_contrib in 100i128..1_000i128,
+    ) {
+        let (env, _admin, creator, contributor1, _contributor2, _token, token_admin, client) = setup_env();
+
+        let cap = (first_contrib + second_contrib).min(2_000i128);
+        let total_mint = (first_contrib + second_contrib) * 2;
+
+        token_admin.mint(&contributor1, &total_mint);
+
+        let campaign_id = client.create_campaign(&make_params(
+            creator.clone(),
+            String::from_str(&env, "Cap Test Campaign"),
+            String::from_str(&env, "Testing lifetime cap"),
+            10_000,
+            30,
+            Category::Educator,
+            false,
+            0,
+            cap,
+        ));
+        client.verify_campaign(&campaign_id);
+
+        client.contribute(&campaign_id, &contributor1, &first_contrib);
+
+        // Try second contribution that might exceed cap
+        let attempted_total = first_contrib + second_contrib;
+        let should_succeed = attempted_total <= cap;
+
+        match client.try_contribute(&campaign_id, &contributor1, &second_contrib) {
+            Ok(_) => {
+                prop_assert!(should_succeed,
+                    "Contribution should succeed only if within cap: {} <= {}",
+                    attempted_total, cap);
+                let recorded = client.get_contribution(&campaign_id, &contributor1);
+                prop_assert_eq!(recorded, attempted_total,
+                    "Recorded contribution should be sum of both");
+            }
+            Err(Ok(Error::ContributionCapExceeded)) => {
+                prop_assert!(!should_succeed,
+                    "Contribution should fail only if exceeds cap: {} > {}",
+                    attempted_total, cap);
+            }
+            Err(e) => prop_assert!(false, "Unexpected error: {:?}", e),
+        }
+    }
+}
+
+// ── edge-case: zero-amount and max i128 contribution inputs (#1211) ──────────
+
+#[test]
+fn test_contribute_zero_amount_is_rejected() {
+    let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Zero Amount"),
+        String::from_str(&env, "Testing zero contribution"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    let res = client.try_contribute(&campaign_id, &contributor1, &0);
+    assert_eq!(res.unwrap_err().unwrap(), Error::ContributionMustBePositive);
+
+    assert_eq!(client.get_contribution(&campaign_id, &contributor1), 0);
+    assert_eq!(client.get_campaign(&campaign_id).amount_raised, 0);
+}
+
+#[test]
+fn test_contribute_negative_amount_is_rejected() {
+    let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Negative Amount"),
+        String::from_str(&env, "Testing negative contribution"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    let res = client.try_contribute(&campaign_id, &contributor1, &-1);
+    assert_eq!(res.unwrap_err().unwrap(), Error::ContributionMustBePositive);
+}
+
+#[test]
+fn test_contribute_max_i128_returns_overflow_not_panic() {
+    let (env, _admin, creator, contributor1, _, _, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &1_000_000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Max i128"),
+        String::from_str(&env, "Testing max i128 edge case"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    let res = client.try_contribute(&campaign_id, &contributor1, &i128::MAX);
+    assert!(res.is_err());
+    assert_eq!(client.get_contribution(&campaign_id, &contributor1), 0);
+    assert_eq!(client.get_campaign(&campaign_id).amount_raised, 0);
+}
+
+#[test]
+fn test_contribute_one_is_valid_minimum() {
+    let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Min Amount"),
+        String::from_str(&env, "Testing minimum contribution"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    client.contribute(&campaign_id, &contributor1, &1);
+    assert_eq!(client.get_contribution(&campaign_id, &contributor1), 1);
+    assert_eq!(client.get_campaign(&campaign_id).amount_raised, 1);
+}
+
+#[test]
+fn test_batch_contribute_with_zero_amount_item_is_rejected() {
+    let (env, _admin, creator, contributor1, _, _token, token_admin, client) = setup_env();
+    token_admin.mint(&contributor1, &5000);
+
+    let campaign_id = client.create_campaign(&make_params(
+        creator.clone(),
+        String::from_str(&env, "Batch Zero"),
+        String::from_str(&env, "Testing batch with zero"),
+        1000,
+        30,
+        Category::Educator,
+        false,
+        0,
+        0i128,
+    ));
+    client.verify_campaign(&campaign_id);
+
+    let res = client.try_batch_contribute(
+        &contributor1,
+        &soroban_sdk::vec![&env, (campaign_id, 0i128)],
+    );
+    assert_eq!(res.unwrap_err().unwrap(), Error::ContributionMustBePositive);
+    assert_eq!(client.get_contribution(&campaign_id, &contributor1), 0);
 }
